@@ -21,10 +21,21 @@ const FALLBACK_MODEL = process.env.VERTEX_FALLBACK_MODEL || '';
 const API_KEY = process.env.PROXY_API_KEY || '';
 const ALLOW_UNAUTHENTICATED = process.env.ALLOW_UNAUTHENTICATED === 'true';
 
-const MAX_ATTEMPTS = readInt('VERTEX_MAX_ATTEMPTS', 5, 1, 10); // total attempts, including the first call
+// --- Retry policy -------------------------------------------------------------
+// Retries are limited by TIME, not by a fixed attempt count. The proxy keeps
+// retrying overloaded/failed calls (429, 5xx, network errors) with exponential
+// backoff + jitter until the budget runs out. Default: 75 s (middle of 60-90 s).
+const RETRY_BUDGET_MS = readInt('VERTEX_RETRY_BUDGET_MS', 75000, 5000, 600000);
+// Optional hard cap on attempts. 0 = no cap, only the time budget applies.
+const MAX_ATTEMPTS = readInt('VERTEX_MAX_ATTEMPTS', 0, 0, 1000);
 const INITIAL_RETRY_DELAY_MS = readInt('VERTEX_INITIAL_RETRY_DELAY_MS', 1000, 100, 30000);
-const MAX_RETRY_DELAY_MS = readInt('VERTEX_MAX_RETRY_DELAY_MS', 30000, 1000, 120000);
+const MAX_RETRY_DELAY_MS = readInt('VERTEX_MAX_RETRY_DELAY_MS', 10000, 1000, 60000);
+// Timeout for a single attempt to get response headers from Vertex. A response
+// that is already streaming is never cut by the retry budget.
 const REQUEST_TIMEOUT_MS = readInt('VERTEX_REQUEST_TIMEOUT_MS', 120000, 10000, 600000);
+// If a fallback model is set, switch to it after the primary model has been
+// overloaded (429/503) for this long. The time budget is shared by both models.
+const FALLBACK_AFTER_MS = readInt('VERTEX_FALLBACK_AFTER_MS', 20000, 0, 600000);
 
 // This queue is local to a single Node/Cloud Run instance. It smooths bursts
 // handled by this instance; it is not a project-wide distributed rate limiter.
@@ -34,6 +45,7 @@ let activeRequests = 0;
 const requestQueue = [];
 
 const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
+const OVERLOAD_STATUS_CODES = new Set([429, 503]);
 const RETRYABLE_NETWORK_CODES = new Set([
   'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EAI_AGAIN', 'EPIPE',
   'ENOTFOUND', 'EHOSTUNREACH', 'ECONNREFUSED'
@@ -49,8 +61,18 @@ function readInt(name, fallback, min, max) {
   return Math.max(min, Math.min(max, parsed));
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+// Sleep that ends early if the client disconnects (signal aborted).
+function sleep(ms, signal) {
+  return new Promise(resolve => {
+    if (signal && signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 function constantTimeEqual(a, b) {
@@ -102,6 +124,13 @@ class QueueFullError extends Error {
   constructor() {
     super('Proxy queue is full. Please retry shortly.');
     this.name = 'QueueFullError';
+  }
+}
+
+class ClientGoneError extends Error {
+  constructor() {
+    super('Client disconnected before the request finished.');
+    this.name = 'ClientGoneError';
   }
 }
 
@@ -194,6 +223,8 @@ function getRetryAfterMs(headers) {
   return null;
 }
 
+// Exponential backoff: 1s, 2s, 4s, 8s, then capped at MAX_RETRY_DELAY_MS,
+// each with +/-50% jitter so parallel requests do not retry in lockstep.
 function retryDelay(retryIndex, headers) {
   const retryAfter = getRetryAfterMs(headers);
   if (retryAfter !== null) {
@@ -204,13 +235,13 @@ function retryDelay(retryIndex, headers) {
     INITIAL_RETRY_DELAY_MS * (2 ** retryIndex),
     MAX_RETRY_DELAY_MS
   );
-  // Equal-ish jitter prevents concurrent clients from retrying in lockstep.
-  return Math.round(base * (0.5 + Math.random()));
+  return Math.min(Math.round(base * (0.5 + Math.random())), MAX_RETRY_DELAY_MS);
 }
 
 function isRetryableNetworkError(error) {
   if (!error) return false;
-  if (error.name === 'AbortError') return true;
+  // node-fetch v2 reports its own timeout as FetchError with type 'request-timeout'.
+  if (error.type === 'request-timeout') return true;
   return RETRYABLE_NETWORK_CODES.has(error.code) || RETRYABLE_NETWORK_CODES.has(error.errno);
 }
 
@@ -221,58 +252,10 @@ class VertexHttpError extends Error {
     this.status = status;
     this.bodyText = bodyText;
     this.headers = headers;
+    this.retriesExhausted = false;
+    this.attempts = 1;
+    this.elapsedMs = 0;
   }
-}
-
-async function fetchWithRetry(url, options, modelName, stream) {
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const response = await fetch(url, {
-        ...options,
-        timeout: REQUEST_TIMEOUT_MS,
-      });
-
-      if (response.ok) return response;
-
-      const bodyText = await response.text();
-      const retryable = RETRYABLE_STATUS_CODES.has(response.status);
-      if (!retryable || attempt >= MAX_ATTEMPTS) {
-        throw new VertexHttpError(response.status, bodyText, response.headers);
-      }
-
-      const delay = retryDelay(attempt - 1, response.headers);
-      console.warn(JSON.stringify({
-        event: 'vertex_retry',
-        model: modelName,
-        stream,
-        status: response.status,
-        attempt,
-        nextAttempt: attempt + 1,
-        delayMs: delay,
-      }));
-      await sleep(delay);
-    } catch (error) {
-      if (error instanceof VertexHttpError) throw error;
-
-      if (!isRetryableNetworkError(error) || attempt >= MAX_ATTEMPTS) {
-        throw error;
-      }
-
-      const delay = retryDelay(attempt - 1, null);
-      console.warn(JSON.stringify({
-        event: 'vertex_network_retry',
-        model: modelName,
-        stream,
-        errorCode: error.code || error.name || 'UNKNOWN',
-        attempt,
-        nextAttempt: attempt + 1,
-        delayMs: delay,
-      }));
-      await sleep(delay);
-    }
-  }
-
-  throw new Error('Vertex AI request failed after retries.');
 }
 
 async function getAccessToken() {
@@ -283,40 +266,111 @@ async function getAccessToken() {
   return token;
 }
 
-async function callVertex(modelName, stream, vertexBody, accessToken, allowFallback) {
-  const makeCall = currentModel => fetchWithRetry(
-    buildVertexUrl(currentModel, stream),
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify(vertexBody),
-    },
-    currentModel,
-    stream
-  );
+/**
+ * Calls Vertex and keeps retrying retryable failures with exponential backoff
+ * until RETRY_BUDGET_MS has passed. One time budget covers the primary model
+ * and the optional fallback model. Stops immediately if the client disconnects.
+ */
+async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertexBody, accessToken, signal }) {
+  const startedAt = Date.now();
+  const deadline = startedAt + RETRY_BUDGET_MS;
+  const fallbackAvailable = allowFallback && FALLBACK_MODEL && FALLBACK_MODEL !== primaryModel;
+  const payload = JSON.stringify(vertexBody);
 
-  try {
-    return { response: await makeCall(modelName), modelName };
-  } catch (error) {
-    const canFallback = allowFallback
-      && FALLBACK_MODEL
-      && FALLBACK_MODEL !== modelName
-      && error instanceof VertexHttpError
-      && [429, 503].includes(error.status);
+  let attempt = 0;
+  let lastError = null;
+  let usingFallback = false;
 
-    if (!canFallback) throw error;
+  for (;;) {
+    if (signal.aborted) throw new ClientGoneError();
 
+    if (!usingFallback && fallbackAvailable
+        && lastError instanceof VertexHttpError
+        && OVERLOAD_STATUS_CODES.has(lastError.status)
+        && Date.now() - startedAt >= FALLBACK_AFTER_MS) {
+      usingFallback = true;
+      console.warn(JSON.stringify({
+        event: 'vertex_fallback',
+        fromModel: primaryModel,
+        toModel: FALLBACK_MODEL,
+        status: lastError.status,
+        elapsedMs: Date.now() - startedAt,
+      }));
+    }
+
+    const modelName = usingFallback ? FALLBACK_MODEL : primaryModel;
+    attempt += 1;
+
+    let response = null;
+    try {
+      response = await fetch(buildVertexUrl(modelName, stream), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${accessToken}`,
+        },
+        body: payload,
+        timeout: REQUEST_TIMEOUT_MS,
+        signal,
+      });
+    } catch (error) {
+      if (signal.aborted) throw new ClientGoneError();
+      if (!isRetryableNetworkError(error)) throw error;
+      lastError = error;
+    }
+
+    if (response) {
+      if (response.ok) {
+        if (attempt > 1) {
+          console.log(JSON.stringify({
+            event: 'vertex_retry_succeeded',
+            model: modelName,
+            attempts: attempt,
+            elapsedMs: Date.now() - startedAt,
+          }));
+        }
+        return { response, modelName };
+      }
+
+      const bodyText = await response.text().catch(() => '');
+      const httpError = new VertexHttpError(response.status, bodyText, response.headers);
+      httpError.attempts = attempt;
+      httpError.elapsedMs = Date.now() - startedAt;
+      // 400, 401, 403, 404 etc. will not fix themselves: fail fast.
+      if (!RETRYABLE_STATUS_CODES.has(response.status)) throw httpError;
+      lastError = httpError;
+    }
+
+    if (MAX_ATTEMPTS > 0 && attempt >= MAX_ATTEMPTS) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+
+    // Never sleep past the deadline; the last attempt happens right at the end.
+    const delay = Math.min(
+      retryDelay(attempt - 1, response ? response.headers : null),
+      remaining
+    );
     console.warn(JSON.stringify({
-      event: 'vertex_fallback',
-      fromModel: modelName,
-      toModel: FALLBACK_MODEL,
-      status: error.status,
+      event: 'vertex_retry',
+      model: modelName,
+      stream,
+      status: response ? response.status : undefined,
+      errorCode: response ? undefined : (lastError.code || lastError.type || lastError.name || 'UNKNOWN'),
+      attempt,
+      nextAttempt: attempt + 1,
+      delayMs: delay,
+      elapsedMs: Date.now() - startedAt,
+      budgetLeftMs: remaining,
     }));
-    return { response: await makeCall(FALLBACK_MODEL), modelName: FALLBACK_MODEL };
+    await sleep(delay, signal);
   }
+
+  if (lastError instanceof VertexHttpError) {
+    lastError.retriesExhausted = true;
+    lastError.attempts = attempt;
+    lastError.elapsedMs = Date.now() - startedAt;
+  }
+  throw lastError || new Error('Vertex AI request failed after retries.');
 }
 
 function parseJson(text) {
@@ -325,6 +379,15 @@ function parseJson(text) {
   } catch (_) {
     return text;
   }
+}
+
+function upstreamMessage(parsedBody) {
+  if (parsedBody && typeof parsedBody === 'object') {
+    const inner = Array.isArray(parsedBody) ? parsedBody[0] : parsedBody;
+    if (inner && inner.error && typeof inner.error.message === 'string') return inner.error.message;
+  }
+  if (typeof parsedBody === 'string' && parsedBody) return parsedBody.slice(0, 500);
+  return '';
 }
 
 function openAiFinishReason(vertexReason) {
@@ -405,6 +468,12 @@ function streamVertexResponse(vertexResponse, res, modelName, completionId) {
     });
 
     body.on('error', error => {
+      if (error && error.name === 'AbortError') {
+        // Client went away; nothing left to send.
+        settled = true;
+        resolve();
+        return;
+      }
       console.error('Vertex stream error:', error.message);
       if (!res.destroyed && !res.writableEnded) {
         res.write(`event: error\ndata: ${JSON.stringify({ error: { message: 'Vertex AI stream was interrupted.' } })}\n\n`);
@@ -438,6 +507,13 @@ app.get(['/v1/models', '/v1/v1/models'], (req, res) => {
 async function handleChat(req, res) {
   if (!checkAuth(req, res)) return;
 
+  // Abort waiting/retrying (and stop paying for generation) if the client
+  // disconnects, e.g. the user cancels or regenerates in JanitorAI.
+  const clientAbort = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) clientAbort.abort();
+  });
+
   let releaseSlot;
   try {
     if (!PROJECT_ID) {
@@ -467,14 +543,17 @@ async function handleChat(req, res) {
     );
 
     releaseSlot = await acquireRequestSlot();
+    if (clientAbort.signal.aborted) throw new ClientGoneError();
+
     const accessToken = await getAccessToken();
-    const result = await callVertex(
-      modelName,
+    const result = await callVertexWithRetry({
+      primaryModel: modelName,
+      allowFallback: modelName === MODEL,
       stream,
       vertexBody,
       accessToken,
-      modelName === MODEL
-    );
+      signal: clientAbort.signal,
+    });
 
     const vertexResponse = result.response;
     const servedModel = result.modelName;
@@ -521,6 +600,12 @@ async function handleChat(req, res) {
       },
     });
   } catch (error) {
+    if (error instanceof ClientGoneError || clientAbort.signal.aborted) {
+      console.log(JSON.stringify({ event: 'client_disconnected' }));
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
     if (error instanceof QueueFullError) {
       res.setHeader('Retry-After', '3');
       return res.status(503).json({ error: { message: error.message, code: 'PROXY_QUEUE_FULL' } });
@@ -528,13 +613,26 @@ async function handleChat(req, res) {
 
     if (error instanceof VertexHttpError) {
       const parsedBody = parseJson(error.bodyText);
+      const detail = upstreamMessage(parsedBody);
       console.error(JSON.stringify({
-        event: 'vertex_request_failed',
+        event: error.retriesExhausted ? 'vertex_retries_exhausted' : 'vertex_request_failed',
         status: error.status,
         model: req.body && req.body.model ? req.body.model : MODEL,
+        attempts: error.attempts,
+        elapsedMs: error.elapsedMs,
         error: typeof parsedBody === 'string' ? parsedBody.slice(0, 1000) : parsedBody,
       }));
-      return res.status(error.status).json({ error: parsedBody });
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const message = error.retriesExhausted
+        ? `Vertex AI is overloaded or unavailable (HTTP ${error.status}). Gave up after ${error.attempts} attempts in ${Math.round(error.elapsedMs / 1000)}s.${detail ? ' ' + detail : ''}`
+        : (detail || `Vertex AI returned HTTP ${error.status}.`);
+      return res.status(error.status).json({
+        error: { message, code: error.status, upstream: parsedBody },
+      });
     }
 
     console.error('Proxy request failed:', error && error.stack ? error.stack : error);
@@ -546,7 +644,7 @@ async function handleChat(req, res) {
     return res.status(502).json({
       error: {
         message: error && error.message ? error.message : 'Unexpected proxy error.',
-        code: error && error.code ? error.code : 'PROXY_ERROR',
+        code: error && (error.code || error.type) ? (error.code || error.type) : 'PROXY_ERROR',
       },
     });
   } finally {
@@ -567,7 +665,10 @@ app.listen(PORT, () => {
     location: LOCATION,
     model: MODEL,
     fallbackConfigured: Boolean(FALLBACK_MODEL),
-    maxAttempts: MAX_ATTEMPTS,
+    fallbackAfterMs: FALLBACK_AFTER_MS,
+    retryBudgetMs: RETRY_BUDGET_MS,
+    maxAttempts: MAX_ATTEMPTS || 'unlimited (time budget only)',
+    maxRetryDelayMs: MAX_RETRY_DELAY_MS,
     maxConcurrentRequestsPerInstance: MAX_CONCURRENT_REQUESTS,
   }));
 
