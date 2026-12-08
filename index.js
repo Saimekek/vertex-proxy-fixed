@@ -4,6 +4,7 @@ const express = require('express');
 const { GoogleAuth } = require('google-auth-library');
 const fetch = require('node-fetch');
 const crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
 
 const app = express();
 app.disable('x-powered-by');
@@ -14,17 +15,30 @@ app.use(express.json({ limit: process.env.MAX_BODY_SIZE || '10mb' }));
 // -----------------------------------------------------------------------------
 const PROJECT_ID = process.env.VERTEX_PROJECT;
 const LOCATION = process.env.VERTEX_LOCATION || 'global';
+// Claude models on Vertex are available only in some regions. Override the
+// region for Anthropic models here if it differs from VERTEX_LOCATION.
+const ANTHROPIC_LOCATION = process.env.VERTEX_ANTHROPIC_LOCATION || LOCATION;
+const ANTHROPIC_VERSION = process.env.ANTHROPIC_VERSION || 'vertex-2023-10-16';
+// Claude requires the conversation to start with a user turn. JanitorAI usually
+// sends the bot's greeting (assistant) first, so this short user turn is
+// inserted in front of it when needed.
+const ANTHROPIC_START_MESSAGE = (process.env.ANTHROPIC_START_MESSAGE || '').trim() || '[Start]';
+
 // This is the default from the supplied project. Set VERTEX_MODEL explicitly in
-// Cloud Run if you want a different model.
-const MODEL = process.env.VERTEX_MODEL || 'gemini-3.1-pro-preview';
-const FALLBACK_MODEL = process.env.VERTEX_FALLBACK_MODEL || '';
+// Cloud Run if you want a different model (Gemini or Claude).
+const MODEL = normalizeModelName(process.env.VERTEX_MODEL || 'gemini-3.1-pro-preview');
+const FALLBACK_MODEL = normalizeModelName(process.env.VERTEX_FALLBACK_MODEL || '');
+// Optional comma-separated list of extra model IDs to show in /v1/models.
+const EXTRA_MODELS = (process.env.EXTRA_MODELS || '')
+  .split(',').map(normalizeModelName).filter(Boolean);
 const API_KEY = process.env.PROXY_API_KEY || '';
 const ALLOW_UNAUTHENTICATED = process.env.ALLOW_UNAUTHENTICATED === 'true';
+const DEFAULT_MAX_TOKENS = readInt('DEFAULT_MAX_TOKENS', 8192, 1, 1000000);
 
 // --- Retry policy -------------------------------------------------------------
 // Retries are limited by TIME, not by a fixed attempt count. The proxy keeps
-// retrying overloaded/failed calls (429, 5xx, network errors) with exponential
-// backoff + jitter until the budget runs out. Default: 75 s (middle of 60-90 s).
+// retrying overloaded/failed calls (429, 529, 5xx, network errors) with
+// exponential backoff + jitter until the budget runs out. Default: 75 s.
 const RETRY_BUDGET_MS = readInt('VERTEX_RETRY_BUDGET_MS', 75000, 5000, 600000);
 // Optional hard cap on attempts. 0 = no cap, only the time budget applies.
 const MAX_ATTEMPTS = readInt('VERTEX_MAX_ATTEMPTS', 0, 0, 1000);
@@ -34,7 +48,7 @@ const MAX_RETRY_DELAY_MS = readInt('VERTEX_MAX_RETRY_DELAY_MS', 10000, 1000, 600
 // that is already streaming is never cut by the retry budget.
 const REQUEST_TIMEOUT_MS = readInt('VERTEX_REQUEST_TIMEOUT_MS', 120000, 10000, 600000);
 // If a fallback model is set, switch to it after the primary model has been
-// overloaded (429/503) for this long. The time budget is shared by both models.
+// overloaded (429/503/529) for this long. The time budget is shared.
 const FALLBACK_AFTER_MS = readInt('VERTEX_FALLBACK_AFTER_MS', 20000, 0, 600000);
 
 // This queue is local to a single Node/Cloud Run instance. It smooths bursts
@@ -44,8 +58,9 @@ const MAX_QUEUE_LENGTH = readInt('MAX_QUEUE_LENGTH', 50, 0, 10000);
 let activeRequests = 0;
 const requestQueue = [];
 
-const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
-const OVERLOAD_STATUS_CODES = new Set([429, 503]);
+// 529 = Anthropic "overloaded_error".
+const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504, 529]);
+const OVERLOAD_STATUS_CODES = new Set([429, 503, 529]);
 const RETRYABLE_NETWORK_CODES = new Set([
   'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EAI_AGAIN', 'EPIPE',
   'ENOTFOUND', 'EHOSTUNREACH', 'ECONNREFUSED'
@@ -59,6 +74,19 @@ function readInt(name, fallback, min, max) {
   const parsed = Number.parseInt(process.env[name] || '', 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+// Accepts "claude-x", "anthropic/claude-x", "google/gemini-x" and
+// "publishers/anthropic/models/claude-x"; returns the bare model ID.
+function normalizeModelName(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^publishers\/[^/]+\/models\//i, '')
+    .replace(/^(google|anthropic)\//i, '');
+}
+
+function providerFor(modelName) {
+  return /^claude/i.test(modelName) ? 'anthropic' : 'google';
 }
 
 // Sleep that ends early if the client disconnects (signal aborted).
@@ -159,14 +187,18 @@ function releaseRequestSlot() {
 }
 
 // -----------------------------------------------------------------------------
-// Vertex AI request helpers
+// Vertex AI request builders (Gemini and Claude)
 // -----------------------------------------------------------------------------
 function buildVertexUrl(modelName, stream) {
-  const baseUrl = LOCATION === 'global'
+  const provider = providerFor(modelName);
+  const location = provider === 'anthropic' ? ANTHROPIC_LOCATION : LOCATION;
+  const baseUrl = location === 'global'
     ? 'https://aiplatform.googleapis.com'
-    : `https://${LOCATION}-aiplatform.googleapis.com`;
-  const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-  return `${baseUrl}/v1/projects/${encodeURIComponent(PROJECT_ID)}/locations/${encodeURIComponent(LOCATION)}/publishers/google/models/${encodeURIComponent(modelName)}:${action}`;
+    : `https://${location}-aiplatform.googleapis.com`;
+  const action = provider === 'anthropic'
+    ? (stream ? 'streamRawPredict' : 'rawPredict')
+    : (stream ? 'streamGenerateContent?alt=sse' : 'generateContent');
+  return `${baseUrl}/v1/projects/${encodeURIComponent(PROJECT_ID)}/locations/${encodeURIComponent(location)}/publishers/${provider}/models/${encodeURIComponent(modelName)}:${action}`;
 }
 
 function contentToText(content) {
@@ -182,10 +214,24 @@ function contentToText(content) {
   return JSON.stringify(content);
 }
 
-function buildVertexBody(messages, maxTokens, temperature) {
-  const systemMessages = messages.filter(m => m.role === 'system' || m.role === 'developer');
+function isSystemMessage(m) {
+  return m.role === 'system' || m.role === 'developer';
+}
+
+function resolveMaxTokens(maxTokens) {
+  const n = Number(maxTokens);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MAX_TOKENS;
+}
+
+function normalizeStop(stop) {
+  const list = Array.isArray(stop) ? stop : (typeof stop === 'string' ? [stop] : []);
+  return list.filter(s => typeof s === 'string' && s.length > 0);
+}
+
+function buildGeminiBody({ messages, maxTokens, temperature, stop }) {
+  const systemMessages = messages.filter(isSystemMessage);
   const vertexMessages = messages
-    .filter(m => m.role !== 'system' && m.role !== 'developer')
+    .filter(m => !isSystemMessage(m))
     .map(m => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: contentToText(m.content) }],
@@ -194,12 +240,13 @@ function buildVertexBody(messages, maxTokens, temperature) {
   const body = {
     contents: vertexMessages,
     generationConfig: {
-      maxOutputTokens: Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
-        ? Number(maxTokens)
-        : 8192,
+      maxOutputTokens: resolveMaxTokens(maxTokens),
       temperature: typeof temperature === 'number' ? temperature : 1.0,
     },
   };
+
+  const stopSequences = normalizeStop(stop).slice(0, 5); // Gemini allows max 5
+  if (stopSequences.length) body.generationConfig.stopSequences = stopSequences;
 
   if (systemMessages.length > 0) {
     body.systemInstruction = {
@@ -210,6 +257,60 @@ function buildVertexBody(messages, maxTokens, temperature) {
   return body;
 }
 
+function buildAnthropicBody({ messages, maxTokens, temperature, stop }, stream) {
+  const system = messages
+    .filter(isSystemMessage)
+    .map(m => contentToText(m.content))
+    .filter(text => text.trim())
+    .join('\n\n');
+
+  // Claude rejects empty turns, so skip them and merge consecutive turns with
+  // the same role into one.
+  const turns = [];
+  for (const m of messages) {
+    if (isSystemMessage(m)) continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const text = contentToText(m.content);
+    if (!text.trim()) continue;
+    const last = turns[turns.length - 1];
+    if (last && last.role === role) last.content += `\n\n${text}`;
+    else turns.push({ role, content: text });
+  }
+
+  // The first turn must come from the user.
+  if (turns.length === 0 || turns[0].role !== 'user') {
+    turns.unshift({ role: 'user', content: ANTHROPIC_START_MESSAGE });
+  }
+
+  // A final assistant turn is a "prefill"; Claude rejects trailing whitespace.
+  const lastTurn = turns[turns.length - 1];
+  if (lastTurn.role === 'assistant') lastTurn.content = lastTurn.content.replace(/\s+$/, '');
+
+  const body = {
+    anthropic_version: ANTHROPIC_VERSION,
+    max_tokens: resolveMaxTokens(maxTokens),
+    messages: turns,
+  };
+  if (system) body.system = system;
+  // Claude accepts temperature only between 0 and 1.
+  if (typeof temperature === 'number' && Number.isFinite(temperature)) {
+    body.temperature = Math.min(1, Math.max(0, temperature));
+  }
+  const stopSequences = normalizeStop(stop).filter(s => s.trim());
+  if (stopSequences.length) body.stop_sequences = stopSequences;
+  if (stream) body.stream = true;
+  return body;
+}
+
+function buildRequestBody(modelName, params, stream) {
+  return providerFor(modelName) === 'anthropic'
+    ? buildAnthropicBody(params, stream)
+    : buildGeminiBody(params);
+}
+
+// -----------------------------------------------------------------------------
+// Retry helpers
+// -----------------------------------------------------------------------------
 function getRetryAfterMs(headers) {
   if (!headers || typeof headers.get !== 'function') return null;
   const value = headers.get('retry-after');
@@ -266,20 +367,96 @@ async function getAccessToken() {
   return token;
 }
 
+// -----------------------------------------------------------------------------
+// Claude streaming pre-check
+// -----------------------------------------------------------------------------
+// Claude can answer a streaming call with HTTP 200 and then immediately send an
+// "overloaded_error" event. Reading the first event before replying to the
+// client lets the proxy retry that case like a normal 529.
+function peekFirstSseEvent(body, timeoutMs) {
+  return new Promise(resolve => {
+    const decoder = new StringDecoder('utf8');
+    let text = '';
+    let done = false;
+
+    // Keep a listener attached so a late socket error can never crash the process.
+    body.on('error', () => {});
+
+    const finish = (event, extra = {}) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      body.removeListener('data', onData);
+      body.removeListener('end', onEnd);
+      body.removeListener('error', onError);
+      body.pause();
+      resolve({ decoder, prefix: text, event, ...extra });
+    };
+
+    const onData = chunk => {
+      text += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      const lines = text.split(/\r?\n/);
+      lines.pop(); // the last line may still be incomplete
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        let data;
+        try { data = JSON.parse(trimmed.slice(5).trim()); } catch (_) { continue; }
+        if (data && data.type === 'ping') continue;
+        finish(data);
+        return;
+      }
+    };
+    const onEnd = () => finish(null, { ended: true });
+    const onError = error => finish({ type: 'error', error: { type: 'stream_error', message: error.message } });
+    const timer = setTimeout(() => finish(null, { timedOut: true }), timeoutMs);
+
+    body.on('data', onData);
+    body.once('end', onEnd);
+    body.once('error', onError);
+  });
+}
+
+const ANTHROPIC_ERROR_STATUS = {
+  overloaded_error: 529,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  stream_error: 502,
+  invalid_request_error: 400,
+  authentication_error: 401,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+};
+
+function anthropicPeekFailure(peek) {
+  if (!peek.event) {
+    if (peek.timedOut) return { status: 504, bodyText: JSON.stringify({ error: { message: 'Claude did not start streaming in time.' } }) };
+    return { status: 502, bodyText: JSON.stringify({ error: { message: 'Claude returned an empty stream.' } }) };
+  }
+  if (peek.event.type === 'error') {
+    const errType = peek.event.error && peek.event.error.type;
+    return { status: ANTHROPIC_ERROR_STATUS[errType] || 500, bodyText: JSON.stringify(peek.event) };
+  }
+  return null;
+}
+
 /**
  * Calls Vertex and keeps retrying retryable failures with exponential backoff
  * until RETRY_BUDGET_MS has passed. One time budget covers the primary model
- * and the optional fallback model. Stops immediately if the client disconnects.
+ * and the optional fallback model (which may be from the other provider).
+ * Stops immediately if the client disconnects.
  */
-async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertexBody, accessToken, signal }) {
+async function callVertexWithRetry({ primaryModel, allowFallback, stream, params, accessToken, signal }) {
   const startedAt = Date.now();
   const deadline = startedAt + RETRY_BUDGET_MS;
   const fallbackAvailable = allowFallback && FALLBACK_MODEL && FALLBACK_MODEL !== primaryModel;
-  const payload = JSON.stringify(vertexBody);
 
   let attempt = 0;
   let lastError = null;
   let usingFallback = false;
+  const payloadCache = new Map();
 
   for (;;) {
     if (signal.aborted) throw new ClientGoneError();
@@ -299,9 +476,14 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertex
     }
 
     const modelName = usingFallback ? FALLBACK_MODEL : primaryModel;
+    const provider = providerFor(modelName);
+    if (!payloadCache.has(modelName)) {
+      payloadCache.set(modelName, JSON.stringify(buildRequestBody(modelName, params, stream)));
+    }
     attempt += 1;
 
     let response = null;
+    let retryHeaders = null;
     try {
       response = await fetch(buildVertexUrl(modelName, stream), {
         method: 'POST',
@@ -309,7 +491,7 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertex
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${accessToken}`,
         },
-        body: payload,
+        body: payloadCache.get(modelName),
         timeout: REQUEST_TIMEOUT_MS,
         signal,
       });
@@ -320,24 +502,42 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertex
     }
 
     if (response) {
+      retryHeaders = response.headers;
+      let httpError = null;
+
       if (response.ok) {
-        if (attempt > 1) {
-          console.log(JSON.stringify({
-            event: 'vertex_retry_succeeded',
-            model: modelName,
-            attempts: attempt,
-            elapsedMs: Date.now() - startedAt,
-          }));
+        let peek = null;
+        if (stream && provider === 'anthropic') {
+          peek = await peekFirstSseEvent(response.body, REQUEST_TIMEOUT_MS);
+          if (signal.aborted) throw new ClientGoneError();
+          const failure = anthropicPeekFailure(peek);
+          if (failure) {
+            response.body.destroy();
+            httpError = new VertexHttpError(failure.status, failure.bodyText, null);
+            retryHeaders = null;
+          }
         }
-        return { response, modelName };
+
+        if (!httpError) {
+          if (attempt > 1) {
+            console.log(JSON.stringify({
+              event: 'vertex_retry_succeeded',
+              model: modelName,
+              attempts: attempt,
+              elapsedMs: Date.now() - startedAt,
+            }));
+          }
+          return { response, modelName, provider, peek };
+        }
+      } else {
+        const bodyText = await response.text().catch(() => '');
+        httpError = new VertexHttpError(response.status, bodyText, response.headers);
       }
 
-      const bodyText = await response.text().catch(() => '');
-      const httpError = new VertexHttpError(response.status, bodyText, response.headers);
       httpError.attempts = attempt;
       httpError.elapsedMs = Date.now() - startedAt;
       // 400, 401, 403, 404 etc. will not fix themselves: fail fast.
-      if (!RETRYABLE_STATUS_CODES.has(response.status)) throw httpError;
+      if (!RETRYABLE_STATUS_CODES.has(httpError.status)) throw httpError;
       lastError = httpError;
     }
 
@@ -346,16 +546,15 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertex
     if (remaining <= 0) break;
 
     // Never sleep past the deadline; the last attempt happens right at the end.
-    const delay = Math.min(
-      retryDelay(attempt - 1, response ? response.headers : null),
-      remaining
-    );
+    const delay = Math.min(retryDelay(attempt - 1, retryHeaders), remaining);
     console.warn(JSON.stringify({
       event: 'vertex_retry',
       model: modelName,
       stream,
-      status: response ? response.status : undefined,
-      errorCode: response ? undefined : (lastError.code || lastError.type || lastError.name || 'UNKNOWN'),
+      status: lastError instanceof VertexHttpError ? lastError.status : undefined,
+      errorCode: lastError instanceof VertexHttpError
+        ? undefined
+        : (lastError.code || lastError.type || lastError.name || 'UNKNOWN'),
       attempt,
       nextAttempt: attempt + 1,
       delayMs: delay,
@@ -373,6 +572,9 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, vertex
   throw lastError || new Error('Vertex AI request failed after retries.');
 }
 
+// -----------------------------------------------------------------------------
+// Response conversion helpers
+// -----------------------------------------------------------------------------
 function parseJson(text) {
   try {
     return JSON.parse(text);
@@ -390,7 +592,7 @@ function upstreamMessage(parsedBody) {
   return '';
 }
 
-function openAiFinishReason(vertexReason) {
+function geminiFinishReason(vertexReason) {
   if (!vertexReason) return null;
   if (vertexReason === 'MAX_TOKENS') return 'length';
   if (vertexReason === 'SAFETY' || vertexReason === 'BLOCKLIST' || vertexReason === 'PROHIBITED_CONTENT') {
@@ -399,13 +601,50 @@ function openAiFinishReason(vertexReason) {
   return 'stop';
 }
 
+function anthropicFinishReason(stopReason) {
+  if (!stopReason) return null;
+  if (stopReason === 'max_tokens') return 'length';
+  if (stopReason === 'refusal') return 'content_filter';
+  return 'stop';
+}
+
+function parseGeminiResponse(data) {
+  const candidate = data.candidates && data.candidates[0];
+  const parts = candidate && candidate.content && Array.isArray(candidate.content.parts)
+    ? candidate.content.parts
+    : [];
+  const usage = data.usageMetadata || {};
+  const blocked = !candidate && data.promptFeedback && data.promptFeedback.blockReason;
+  return {
+    text: parts.map(part => typeof part.text === 'string' ? part.text : '').join(''),
+    finishReason: blocked ? 'content_filter' : geminiFinishReason(candidate && candidate.finishReason),
+    promptTokens: usage.promptTokenCount || 0,
+    completionTokens: usage.candidatesTokenCount || 0,
+  };
+}
+
+function parseAnthropicResponse(data) {
+  const blocks = Array.isArray(data.content) ? data.content : [];
+  const usage = data.usage || {};
+  const promptTokens = (usage.input_tokens || 0)
+    + (usage.cache_creation_input_tokens || 0)
+    + (usage.cache_read_input_tokens || 0);
+  return {
+    text: blocks.filter(b => b && b.type === 'text').map(b => b.text || '').join(''),
+    finishReason: anthropicFinishReason(data.stop_reason),
+    promptTokens,
+    completionTokens: usage.output_tokens || 0,
+  };
+}
+
 // -----------------------------------------------------------------------------
 // Streaming response conversion (Vertex SSE -> OpenAI-compatible SSE)
 // -----------------------------------------------------------------------------
-function streamVertexResponse(vertexResponse, res, modelName, completionId) {
+function streamVertexResponse(vertexResponse, res, modelName, completionId, provider, peek) {
   return new Promise(resolve => {
     const body = vertexResponse.body;
-    let buffer = '';
+    const decoder = peek ? peek.decoder : new StringDecoder('utf8');
+    let buffer = peek ? peek.prefix : '';
     let settled = false;
 
     const finish = () => {
@@ -430,6 +669,39 @@ function streamVertexResponse(vertexResponse, res, modelName, completionId) {
       res.write(`data: ${JSON.stringify(chunk)}\n\n`);
     };
 
+    const writeError = message => {
+      if (res.destroyed || res.writableEnded) return;
+      res.write(`event: error\ndata: ${JSON.stringify({ error: { message } })}\n\n`);
+    };
+
+    const handleGeminiEvent = data => {
+      const parsed = parseGeminiResponse(data);
+      if (parsed.text) writeChunk({ content: parsed.text });
+      if (parsed.finishReason) writeChunk({}, parsed.finishReason);
+    };
+
+    const handleAnthropicEvent = data => {
+      switch (data.type) {
+        case 'content_block_delta':
+          // Only visible text is forwarded; "thinking" deltas are skipped.
+          if (data.delta && data.delta.type === 'text_delta' && data.delta.text) {
+            writeChunk({ content: data.delta.text });
+          }
+          break;
+        case 'message_delta': {
+          const finishReason = anthropicFinishReason(data.delta && data.delta.stop_reason);
+          if (finishReason) writeChunk({}, finishReason);
+          break;
+        }
+        case 'error':
+          console.error(JSON.stringify({ event: 'claude_stream_error', error: data.error }));
+          writeError((data.error && data.error.message) || 'Claude stream returned an error.');
+          break;
+        default:
+          break; // message_start, content_block_start/stop, message_stop, ping
+      }
+    };
+
     const processLine = line => {
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) return;
@@ -444,28 +716,36 @@ function streamVertexResponse(vertexResponse, res, modelName, completionId) {
         return;
       }
 
-      const candidate = data.candidates && data.candidates[0];
-      const parts = candidate && candidate.content && Array.isArray(candidate.content.parts)
-        ? candidate.content.parts
-        : [];
-      const text = parts.map(part => typeof part.text === 'string' ? part.text : '').join('');
-      if (text) writeChunk({ content: text });
-
-      const finishReason = openAiFinishReason(candidate && candidate.finishReason);
-      if (finishReason) writeChunk({}, finishReason);
+      if (provider === 'anthropic') handleAnthropicEvent(data);
+      else handleGeminiEvent(data);
     };
 
-    body.on('data', chunk => {
-      buffer += chunk.toString('utf8');
+    const processCompleteLines = () => {
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
       for (const line of lines) processLine(line);
+    };
+
+    const onEnd = () => {
+      buffer += decoder.end();
+      if (buffer) processLine(buffer);
+      buffer = '';
+      finish();
+    };
+
+    // Text already read while checking the first event (Claude only).
+    processCompleteLines();
+    if (peek && peek.ended) {
+      onEnd();
+      return;
+    }
+
+    body.on('data', chunk => {
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      processCompleteLines();
     });
 
-    body.on('end', () => {
-      if (buffer) processLine(buffer);
-      finish();
-    });
+    body.on('end', onEnd);
 
     body.on('error', error => {
       if (error && error.name === 'AbortError') {
@@ -475,9 +755,7 @@ function streamVertexResponse(vertexResponse, res, modelName, completionId) {
         return;
       }
       console.error('Vertex stream error:', error.message);
-      if (!res.destroyed && !res.writableEnded) {
-        res.write(`event: error\ndata: ${JSON.stringify({ error: { message: 'Vertex AI stream was interrupted.' } })}\n\n`);
-      }
+      writeError('Vertex AI stream was interrupted.');
       finish();
     });
 
@@ -488,6 +766,8 @@ function streamVertexResponse(vertexResponse, res, modelName, completionId) {
         resolve();
       }
     });
+
+    if (typeof body.resume === 'function') body.resume();
   });
 }
 
@@ -498,9 +778,10 @@ app.get('/', (req, res) => res.json({ status: 'ok' }));
 
 app.get(['/v1/models', '/v1/v1/models'], (req, res) => {
   if (!checkAuth(req, res)) return;
+  const ids = [...new Set([MODEL, FALLBACK_MODEL, ...EXTRA_MODELS].filter(Boolean))];
   res.json({
     object: 'list',
-    data: [{ id: MODEL, object: 'model', created: 1700000000, owned_by: 'google' }],
+    data: ids.map(id => ({ id, object: 'model', created: 1700000000, owned_by: providerFor(id) })),
   });
 });
 
@@ -532,15 +813,16 @@ async function handleChat(req, res) {
       return res.status(400).json({ error: 'Each message must contain a role.' });
     }
 
-    const modelName = String(body.model || MODEL).trim();
+    const modelName = normalizeModelName(body.model || MODEL);
     if (!modelName) return res.status(400).json({ error: 'Model name cannot be empty.' });
 
     const stream = body.stream === true;
-    const vertexBody = buildVertexBody(
+    const params = {
       messages,
-      body.max_tokens ?? body.max_completion_tokens,
-      body.temperature
-    );
+      maxTokens: body.max_tokens ?? body.max_completion_tokens,
+      temperature: body.temperature,
+      stop: body.stop,
+    };
 
     releaseSlot = await acquireRequestSlot();
     if (clientAbort.signal.aborted) throw new ClientGoneError();
@@ -550,7 +832,7 @@ async function handleChat(req, res) {
       primaryModel: modelName,
       allowFallback: modelName === MODEL,
       stream,
-      vertexBody,
+      params,
       accessToken,
       signal: clientAbort.signal,
     });
@@ -566,7 +848,7 @@ async function handleChat(req, res) {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
-      await streamVertexResponse(vertexResponse, res, servedModel, completionId);
+      await streamVertexResponse(vertexResponse, res, servedModel, completionId, result.provider, result.peek);
       return;
     }
 
@@ -576,12 +858,9 @@ async function handleChat(req, res) {
       return res.status(502).json({ error: { message: 'Vertex AI returned an invalid JSON response.', raw: responseText } });
     }
 
-    const candidate = data.candidates && data.candidates[0];
-    const parts = candidate && candidate.content && Array.isArray(candidate.content.parts)
-      ? candidate.content.parts
-      : [];
-    const outputText = parts.map(part => typeof part.text === 'string' ? part.text : '').join('');
-    const usage = data.usageMetadata || {};
+    const parsed = result.provider === 'anthropic'
+      ? parseAnthropicResponse(data)
+      : parseGeminiResponse(data);
 
     return res.json({
       id: completionId,
@@ -590,13 +869,13 @@ async function handleChat(req, res) {
       model: servedModel,
       choices: [{
         index: 0,
-        message: { role: 'assistant', content: outputText },
-        finish_reason: openAiFinishReason(candidate && candidate.finishReason) || 'stop',
+        message: { role: 'assistant', content: parsed.text },
+        finish_reason: parsed.finishReason || 'stop',
       }],
       usage: {
-        prompt_tokens: usage.promptTokenCount || 0,
-        completion_tokens: usage.candidatesTokenCount || 0,
-        total_tokens: usage.totalTokenCount || 0,
+        prompt_tokens: parsed.promptTokens,
+        completion_tokens: parsed.completionTokens,
+        total_tokens: parsed.promptTokens + parsed.completionTokens,
       },
     });
   } catch (error) {
@@ -663,8 +942,10 @@ app.listen(PORT, () => {
   console.log(`Vertex proxy listening on port ${PORT}`);
   console.log(JSON.stringify({
     location: LOCATION,
+    anthropicLocation: ANTHROPIC_LOCATION,
     model: MODEL,
-    fallbackConfigured: Boolean(FALLBACK_MODEL),
+    provider: providerFor(MODEL),
+    fallbackModel: FALLBACK_MODEL || null,
     fallbackAfterMs: FALLBACK_AFTER_MS,
     retryBudgetMs: RETRY_BUDGET_MS,
     maxAttempts: MAX_ATTEMPTS || 'unlimited (time budget only)',
