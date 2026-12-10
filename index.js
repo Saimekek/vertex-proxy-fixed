@@ -51,12 +51,6 @@ const REQUEST_TIMEOUT_MS = readInt('VERTEX_REQUEST_TIMEOUT_MS', 120000, 10000, 6
 // overloaded (429/503/529) for this long. The time budget is shared.
 const FALLBACK_AFTER_MS = readInt('VERTEX_FALLBACK_AFTER_MS', 20000, 0, 600000);
 
-// Flex PayGo (cheaper, may be throttled). Gemini only, and only on the global
-// endpoint. Every Gemini request starts in flex; if Google answers with an
-// overload error (429/503) the same request is sent again right away without
-// flex (standard pay-as-you-go). Set VERTEX_FLEX=false to turn this off.
-const FLEX_ENABLED = (process.env.VERTEX_FLEX || 'true').toLowerCase() !== 'false';
-
 // This queue is local to a single Node/Cloud Run instance. It smooths bursts
 // handled by this instance; it is not a project-wide distributed rate limiter.
 const MAX_CONCURRENT_REQUESTS = readInt('MAX_CONCURRENT_REQUESTS', 2, 1, 100);
@@ -205,20 +199,6 @@ function buildVertexUrl(modelName, stream) {
     ? (stream ? 'streamRawPredict' : 'rawPredict')
     : (stream ? 'streamGenerateContent?alt=sse' : 'generateContent');
   return `${baseUrl}/v1/projects/${encodeURIComponent(PROJECT_ID)}/locations/${encodeURIComponent(location)}/publishers/${provider}/models/${encodeURIComponent(modelName)}:${action}`;
-}
-
-function flexSupported(modelName) {
-  return FLEX_ENABLED && providerFor(modelName) === 'google' && LOCATION === 'global';
-}
-
-function buildVertexHeaders(accessToken, useFlex) {
-  const headers = {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${accessToken}`,
-  };
-  // Vertex AI selects Flex PayGo with this header (there is no service_tier field).
-  if (useFlex) headers['X-Vertex-AI-LLM-Shared-Request-Type'] = 'flex';
-  return headers;
 }
 
 function contentToText(content) {
@@ -477,8 +457,6 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, params
   let lastError = null;
   let usingFallback = false;
   const payloadCache = new Map();
-  // Models for which flex already got an overload error during this request.
-  const flexDisabledFor = new Set();
 
   for (;;) {
     if (signal.aborted) throw new ClientGoneError();
@@ -504,14 +482,15 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, params
     }
     attempt += 1;
 
-    const useFlex = flexSupported(modelName) && !flexDisabledFor.has(modelName);
-    let skipBackoff = false;
     let response = null;
     let retryHeaders = null;
     try {
       response = await fetch(buildVertexUrl(modelName, stream), {
         method: 'POST',
-        headers: buildVertexHeaders(accessToken, useFlex),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${accessToken}`,
+        },
         body: payloadCache.get(modelName),
         timeout: REQUEST_TIMEOUT_MS,
         signal,
@@ -545,11 +524,10 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, params
               event: 'vertex_retry_succeeded',
               model: modelName,
               attempts: attempt,
-              flex: useFlex,
               elapsedMs: Date.now() - startedAt,
             }));
           }
-          return { response, modelName, provider, peek, flex: useFlex };
+          return { response, modelName, provider, peek };
         }
       } else {
         const bodyText = await response.text().catch(() => '');
@@ -561,27 +539,11 @@ async function callVertexWithRetry({ primaryModel, allowFallback, stream, params
       // 400, 401, 403, 404 etc. will not fix themselves: fail fast.
       if (!RETRYABLE_STATUS_CODES.has(httpError.status)) throw httpError;
       lastError = httpError;
-
-      // Flex was overloaded: resend the same request right away, without flex.
-      if (useFlex && OVERLOAD_STATUS_CODES.has(httpError.status)) {
-        flexDisabledFor.add(modelName);
-        skipBackoff = true;
-        console.warn(JSON.stringify({
-          event: 'vertex_flex_fallback',
-          model: modelName,
-          stream,
-          status: httpError.status,
-          attempt,
-          elapsedMs: Date.now() - startedAt,
-        }));
-      }
     }
 
     if (MAX_ATTEMPTS > 0 && attempt >= MAX_ATTEMPTS) break;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-
-    if (skipBackoff) continue;
 
     // Never sleep past the deadline; the last attempt happens right at the end.
     const delay = Math.min(retryDelay(attempt - 1, retryHeaders), remaining);
@@ -985,7 +947,6 @@ app.listen(PORT, () => {
     provider: providerFor(MODEL),
     fallbackModel: FALLBACK_MODEL || null,
     fallbackAfterMs: FALLBACK_AFTER_MS,
-    flexEnabled: FLEX_ENABLED && LOCATION === 'global',
     retryBudgetMs: RETRY_BUDGET_MS,
     maxAttempts: MAX_ATTEMPTS || 'unlimited (time budget only)',
     maxRetryDelayMs: MAX_RETRY_DELAY_MS,
